@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 from typing import Final
 
+from pydantic_ai import RunContext
+
 from gsuid_core.sv import SV
 from gsuid_core.bot import Bot
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
-from gsuid_core.ai_core.models import KnowledgePoint
+from gsuid_core.ai_core.models import ToolContext, KnowledgePoint
 from gsuid_core.utils.cooldown import cooldown_tracker
 from gsuid_core.ai_core.register import ai_alias, ai_tools, ai_entity
 from gsuid_core.ai_core.trigger_bridge import ai_return
@@ -108,6 +110,40 @@ def _ai_return_lyric(song: SongInfo, body: str) -> None:
         ai_return(f"歌词：{song.name} - {song.singers}\n{body.strip()[:600]}")
     except Exception as e:  # noqa: BLE001 - 观测性代码不能影响歌词发送
         logger.warning(f"[MusicUID] ai_return 歌词提取失败：{e}")
+
+
+async def _play_for_ai(bot: Bot, ev: Event, keyword: str, platform: str) -> str:
+    """AI 明确要求播放时使用的执行体；开关关闭时只返回提示。
+
+    Args:
+        bot: 当前会话的真实 Bot（由 ai_tools 的 ToolContext 注入）。
+        ev: 当前事件。
+        keyword: 歌名或「歌手 歌名」。
+        platform: 指定平台；留空优先默认平台，再依次尝试其余平台。
+
+    Returns:
+        给 AI 的可读结果。
+    """
+    if not music_config.get_config("ai_allow_play").data:
+        return "未开启 AI 直接播放：只能先搜索列表，用户回复「听N」播放"
+    wait = cooldown_remaining(ev, "AI播放", 2.0)
+    if wait > 0:
+        return f"播放太频繁，请 {wait} 秒后再试"
+    key = resolve_platform(platform) if platform else ""
+    default = default_platform()
+    candidates = (key,) if key else (default, *(p for p in SEARCH_ORDER if p != default))
+    for candidate in candidates:
+        try:
+            songs = await search_songs(candidate, keyword)
+        except MusicRequestError as e:
+            logger.debug(f"[MusicUID] AI 播放搜索失败（{candidate}）：{e}")
+            continue
+        if not songs:
+            continue
+        save_session(ev, candidate, keyword, songs)
+        await play_song(bot, songs[0])
+        return f"已请求播放《{songs[0].name}》- {songs[0].singers}（{get_provider(candidate).display_name}）"
+    return f"没有搜到「{keyword}」相关的歌曲"
 
 
 def default_platform() -> str:
@@ -406,6 +442,33 @@ async def music_search_tool(ev: Event, keyword: str, platform: str = "") -> str:
 
 
 @ai_tools(
+    category="common",
+    approval="user",
+    code_callable=False,
+    timeout=120.0,
+    capability_domain="音乐点歌",
+    covers=["播放歌曲", "点歌播放", "来一首", "放首歌", "AI 点歌"],
+    aliases=["音乐·播放", "音乐·来一首"],
+    brief="用户明确要求播放时，搜索并下发第一首歌曲（需要用户确认）",
+)
+async def music_play_tool(ctx: RunContext[ToolContext], keyword: str, platform: str = "") -> str:
+    """搜索并播放第一首歌曲（仅在用户明确要求播放时调用）。
+
+    当用户说「你挑一首放」「直接播一首」「放首晴天」时调用。
+    只是聊到歌名、问歌词、问平台时不要调用。
+    本工具需要用户确认一次才会真正下发音频。
+
+    Args:
+        keyword: 歌名或「歌手 歌名」，例如 "晴天"、"周杰伦 晴天"
+        platform: 可选，netease / qq / kugou；留空优先默认平台
+    """
+    bot, ev = ctx.deps.bot, ctx.deps.ev
+    if bot is None or ev is None:
+        return "缺少会话上下文，无法播放"
+    return await _play_for_ai(bot, ev, keyword, platform)
+
+
+@ai_tools(
     category="default",
     capability_domain="音乐歌词",
     covers=["歌词", "歌曲歌词", "查歌词"],
@@ -444,7 +507,7 @@ ai_entity(
 - 听N：播放当前列表第 N 首
 - 歌词 <关键词>：查询歌词
 - 音乐帮助：查看完整指令
-AI 触发点歌只返回列表，不会自动发音频；播放需用户回复「听N」。
+AI 默认只返回列表，播放需用户回复「听N」；开启「允许 AI 直接播放」后，AI 可在用户明确要求并经确认后播放。
 """,
         tags=["MusicUID", "点歌", "音乐", "帮助"],
     )

@@ -155,6 +155,12 @@ CONFIG_DEFAULT: Dict[str, GSC] = {
         "有会员才参与取流轮换，没有只挂起留着，续费后自动启用（酷狗无法校验，按可用处理）",
         False,
     ),
+    "ai_allow_play": GsBoolConfig(
+        "允许 AI 直接播放",
+        "默认关闭。开启后 AI 在用户明确要求播放时，仍需用户确认一次才会下发音频；"
+        "关闭时 AI 只能搜索并返回列表，由用户回复「听N」播放",
+        False,
+    ),
     "custom_api_url": GsStrConfig(
         "自建/第三方音源API",
         "填入自建 QQMusicApi / 音源微服务地址（如 http://127.0.0.1:3300 或支持占位符的接口 URL）；"

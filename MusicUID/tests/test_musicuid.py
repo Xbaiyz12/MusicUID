@@ -2782,3 +2782,45 @@ def test_status_metrics_count_accounts(monkeypatch: pytest.MonkeyPatch) -> None:
     assert asyncio.run(lifecycle_module.get_account_num()) == 3
     assert asyncio.run(lifecycle_module.get_active_num()) == 2
     assert "MusicUID" in plugins_status
+
+
+def test_ai_allow_play_defaults_to_off() -> None:
+    from MusicUID.MusicUID.musicuid_config import CONFIG_DEFAULT
+
+    assert CONFIG_DEFAULT["ai_allow_play"].data is False
+
+
+def test_play_for_ai_requires_switch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """开关关闭时 AI 只能拿到提示，不能下发音频。"""
+    from MusicUID.MusicUID import musicuid_play
+
+    monkeypatch.setattr(musicuid_play.music_config, "get_config", lambda name: SimpleNamespace(data=False))
+    result = asyncio.run(musicuid_play._play_for_ai(SimpleNamespace(), Event(user_id="1"), "晴天", ""))
+
+    assert "未开启" in result
+
+
+def test_play_for_ai_plays_first_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    """开关开启且用户确认后，播放第一条搜索结果。"""
+    from MusicUID.MusicUID import musicuid_play
+
+    values = {"ai_allow_play": True, "play_cooldown_sec": 0, "default_platform": "netease"}
+    played: list[SongInfo] = []
+    saved: list[tuple[object, ...]] = []
+
+    async def fake_search(platform: str, keyword: str) -> list[SongInfo]:
+        return [SongInfo(platform=platform, song_id="1", name="晴天", singers="周杰伦")]
+
+    async def fake_play(bot: object, song: SongInfo) -> None:
+        played.append(song)
+
+    monkeypatch.setattr(musicuid_play.music_config, "get_config", lambda name: SimpleNamespace(data=values[name]))
+    monkeypatch.setattr(musicuid_play, "search_songs", fake_search)
+    monkeypatch.setattr(musicuid_play, "play_song", fake_play)
+    monkeypatch.setattr(musicuid_play, "save_session", lambda *args: saved.append(args))
+
+    result = asyncio.run(musicuid_play._play_for_ai(SimpleNamespace(), Event(user_id="1", group_id="100"), "晴天", ""))
+
+    assert played and played[0].name == "晴天"
+    assert saved
+    assert "已请求播放" in result
