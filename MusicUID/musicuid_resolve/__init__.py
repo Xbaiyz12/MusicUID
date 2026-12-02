@@ -393,6 +393,8 @@ async def resolve_share_link(bot: Bot, ev: Event) -> None:
     """
     if not music_config.get_config("enable_resolve").data:
         return
+    if is_message_handled(ev):
+        return
     # 一条消息里可能既有普通链接、又有音乐链接，只取第一个会把后者静默漏掉，
     # 所以逐个 URL 尝试识别，命中音乐链接就处理并结束
     for match in URL_RE.finditer(ev.raw_text):

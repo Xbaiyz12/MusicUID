@@ -412,7 +412,7 @@ async def deliver_audio(
     # 先落成中性临时文件，识别真实容器后再改名；后续发送与转语音都用真实后缀
     temp_path = TEMP_PATH / f"{uuid4().hex}.part"
     # 硬上限：语音上限的 3 倍，且不超过 200MB；流式落盘，超限立即中断
-    max_bytes = min(voice_max_mb * 3, 200) * 1024 * 1024
+    max_bytes = min(max(1, voice_max_mb) * 3, 200) * 1024 * 1024
     try:
         downloaded_size = await download_to_file(audio_url, temp_path, timeout, max_bytes)
     except MusicRequestError as e:

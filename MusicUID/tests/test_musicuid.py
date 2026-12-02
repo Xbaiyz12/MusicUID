@@ -2824,3 +2824,24 @@ def test_play_for_ai_plays_first_result(monkeypatch: pytest.MonkeyPatch) -> None
     assert played and played[0].name == "晴天"
     assert saved
     assert "已请求播放" in result
+
+
+def test_share_link_skips_message_already_handled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """卡片路径已处理的消息，链接路径不能再播一遍。"""
+    from MusicUID.MusicUID import musicuid_resolve as resolve_module
+    from MusicUID.MusicUID.musicuid_config import music_config
+
+    expanded: list[str] = []
+
+    async def fake_expand(url: str) -> str:
+        expanded.append(url)
+        return url
+
+    monkeypatch.setattr(music_config, "get_config", lambda name: SimpleNamespace(data=True))
+    monkeypatch.setattr(resolve_module, "is_message_handled", lambda ev: True)
+    monkeypatch.setattr(resolve_module, "expand_short_link", fake_expand)
+
+    ev = Event(msg_id="m1", raw_text="https://music.163.com/song?id=1")
+    asyncio.run(resolve_module.resolve_share_link(SimpleNamespace(), ev))
+
+    assert expanded == []

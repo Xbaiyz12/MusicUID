@@ -372,26 +372,3 @@ async def download_to_file(url: str, path: Path, timeout: float, max_bytes: int)
     finally:
         await asyncio.to_thread(handle.close)
     return total
-
-
-async def download(url: str, timeout: float) -> bytes:
-    """Download raw bytes from a CDN URL (用于很小的响应，音频请用 download_to_file)。
-
-    这里的 URL 可能来自不可信的自建音源，因此走 :func:`fetch_bytes_checked`：
-    手动逐跳跟随重定向并逐跳校验主机，避免被 302 到内网。
-
-    Args:
-        url: Absolute resource URL.
-        timeout: Total timeout in seconds.
-
-    Returns:
-        The downloaded payload.
-
-    Raises:
-        MusicRequestError: The transport failed, the body is empty, or the URL
-            points at a private/loopback address.
-    """
-    content, _ = await fetch_bytes_checked(url, timeout)
-    if not content:
-        raise MusicRequestError("音频下载失败：返回内容为空")
-    return content
