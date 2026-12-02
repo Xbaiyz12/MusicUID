@@ -8,10 +8,13 @@
 from __future__ import annotations
 
 import json
-from typing import Final
+import threading
+from typing import Final, TypeVar
 from pathlib import Path
 from datetime import datetime
+from functools import wraps
 from dataclasses import dataclass
+from collections.abc import Callable
 
 from gsuid_core.logger import logger
 
@@ -42,6 +45,22 @@ _cursor: dict[str, int] = {}
 
 # 连续取流失败这么多次就把账号挂起，等每日复查再给一次机会
 MAX_ACCOUNT_FAILURES: Final[int] = 3
+
+_T = TypeVar("_T")
+
+# 账号池的读改写必须串行：并发取流时 record_failure 与 save_account 会互相覆盖
+_lock = threading.Lock()
+
+
+def _locked(func: Callable[..., _T]) -> Callable[..., _T]:
+    """串行化账号池的读改写，避免并发写入丢失更新。"""
+
+    @wraps(func)
+    def wrapper(*args: object, **kwargs: object) -> _T:
+        with _lock:
+            return func(*args, **kwargs)
+
+    return wrapper
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,6 +292,7 @@ def load_accounts(platform: str) -> list[MusicAccount]:
     return _read_all().get(platform, [])
 
 
+@_locked
 def save_account(platform: str, name: str, cookie: str, active: bool | None = None) -> bool:
     """保存一个账号；同平台的同一个账号只保留一条，不新增重复条目。
 
@@ -313,6 +333,7 @@ def save_account(platform: str, name: str, cookie: str, active: bool | None = No
     return _write_all(data)
 
 
+@_locked
 def activate_account(platform: str, key: str) -> bool:
     """把某个挂起的账号改为启用。
 
@@ -339,6 +360,7 @@ def activate_account(platform: str, key: str) -> bool:
     return False
 
 
+@_locked
 def remove_account(platform: str, index: int) -> str:
     """按序号删除某个平台的账号。
 
@@ -360,6 +382,7 @@ def remove_account(platform: str, index: int) -> str:
     return removed.name
 
 
+@_locked
 def _update_failure(platform: str, cookie: str, suspend: bool) -> bool:
     """更新某账号的连续失败计数。
 

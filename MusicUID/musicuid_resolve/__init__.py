@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 import json
+import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
@@ -21,6 +23,41 @@ from ..utils.json_tools import to_obj, get_obj, get_str
 from ..musicuid_play.session import save_session
 
 sv_resolve = SV("链接解析", priority=6)
+
+# 同一条消息可能同时命中链接与卡片两条解析路径，按 msg_id 去重，避免一首歌播两遍
+_HANDLED_TTL_SEC = 120.0
+_HANDLED_MAX = 2048
+_handled_messages: OrderedDict[str, float] = OrderedDict()
+
+
+def _purge_handled(now: float) -> None:
+    """清理过期的已处理记录；顺带把容量压到上限以内。"""
+    while _handled_messages:
+        key, stamp = next(iter(_handled_messages.items()))
+        if now - stamp <= _HANDLED_TTL_SEC and len(_handled_messages) <= _HANDLED_MAX:
+            return
+        _handled_messages.popitem(last=False)
+
+
+def is_message_handled(ev: Event) -> bool:
+    """该消息是否已被另一条解析路径处理过；无 msg_id 时不参与去重。"""
+    key = ev.msg_id
+    if not key:
+        return False
+    _purge_handled(time.monotonic())
+    return key in _handled_messages
+
+
+def mark_message_handled(ev: Event) -> None:
+    """标记消息已处理，供链接/卡片两条路径互斥。"""
+    key = ev.msg_id
+    if not key:
+        return
+    now = time.monotonic()
+    _purge_handled(now)
+    _handled_messages[key] = now
+    _handled_messages.move_to_end(key)
+
 
 URL_RE = re.compile(r"https?://[\w\-./?=&%#:@+~]+")
 # 网易云：单曲 song?id= / 歌单 playlist?id= / 专辑 album?id=
@@ -365,6 +402,7 @@ async def resolve_share_link(bot: Bot, ev: Event) -> None:
             logger.debug(f"[MusicUID] 短链展开失败：{e}")
             continue
         if await resolve_link_target(bot, ev, target):
+            mark_message_handled(ev)
             return
 
 
@@ -380,11 +418,14 @@ async def resolve_music_card(bot: Bot, ev: Event) -> None:
     """
     if not music_config.get_config("enable_resolve").data:
         return
+    if is_message_handled(ev):
+        return
     if not has_card_segment(ev):
         return
     cards = iter_music_cards(ev)
     if cards:
         await resolve_card(bot, cards[0])
+        mark_message_handled(ev)
         return
     for url in iter_card_urls(ev):
         try:
@@ -393,4 +434,5 @@ async def resolve_music_card(bot: Bot, ev: Event) -> None:
             logger.debug(f"[MusicUID] 卡片链接展开失败：{e}")
             continue
         if await resolve_link_target(bot, ev, target):
+            mark_message_handled(ev)
             return

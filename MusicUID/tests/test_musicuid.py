@@ -2591,3 +2591,45 @@ def test_bundled_font_enters_renderer_fallback() -> None:
 
     assert register_bundled_fonts() is True
     assert html_render_module.KOREAN_FONT_NAME in html_render_module._font_families("MiSans")
+
+
+def test_message_dedup_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """同一 msg_id 只处理一次；过期或没有 msg_id 时不拦。"""
+    from MusicUID.MusicUID import musicuid_resolve as resolve_module
+
+    resolve_module._handled_messages.clear()
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(resolve_module.time, "monotonic", lambda: clock["now"])
+
+    ev = Event(msg_id="m1")
+    assert resolve_module.is_message_handled(ev) is False
+    resolve_module.mark_message_handled(ev)
+    assert resolve_module.is_message_handled(ev) is True
+
+    # 无 msg_id 的消息不参与去重
+    assert resolve_module.is_message_handled(Event(msg_id="")) is False
+
+    # 超过 TTL 后记录自动清理
+    clock["now"] += resolve_module._HANDLED_TTL_SEC + 1
+    assert resolve_module.is_message_handled(ev) is False
+
+
+def test_account_pool_concurrent_saves_keep_all(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """并发写入不能互相覆盖：10 个线程各存一个号，池子里必须还是 10 个。"""
+    import threading
+
+    from MusicUID.MusicUID.utils import accounts
+
+    monkeypatch.setattr(accounts, "ACCOUNTS_PATH", tmp_path / "accounts.json")
+    monkeypatch.setattr(accounts, "LEGACY_NETEASE_PATH", tmp_path / "legacy.json")
+
+    def worker(index: int) -> None:
+        accounts.save_account("netease", f"号{index}", f"MUSIC_U=u{index}")
+
+    threads = [threading.Thread(target=worker, args=(index,)) for index in range(10)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert len(accounts.load_accounts("netease")) == 10
