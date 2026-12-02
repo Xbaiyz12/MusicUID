@@ -12,6 +12,7 @@ from gsuid_core.sv import SV
 from gsuid_core.bot import Bot
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
+from gsuid_core.subscribe import gs_subscribe
 
 from ..utils.http import USER_AGENT, MusicRequestError, post_json
 from ..musicuid_card import send_text_card
@@ -33,6 +34,9 @@ _BALANCE_URL = "https://music.163.com/weapi/yunbei/balance"
 
 # 签到与领取的日上限，避免异常重试把接口打爆
 _MAX_CLAIM_PER_RUN = 20
+
+# 订阅任务名：全局唯一，带插件前缀，避免和其他插件串味
+SUBSCRIBE_TASK = "MusicUID签到"
 
 
 @dataclass(frozen=True, slots=True)
@@ -306,6 +310,52 @@ async def notify_task_result(target: str, text: str) -> bool:
     return True
 
 
+async def push_to_subscribers(text: str) -> int:
+    """把签到结果推给所有订阅会话，返回成功数量。
+
+    订阅由 gs_subscribe 持久化，跨群、跨适配器、重启不丢；单个会话失败不影响其他会话。
+
+    Args:
+        text: 要推送的内容。
+
+    Returns:
+        成功发送的会话数。
+    """
+    subs = await gs_subscribe.get_subscribe(task_name=SUBSCRIBE_TASK)
+    if not subs:
+        return 0
+    sent = 0
+    for sub in subs:
+        try:
+            await sub.send(text)
+        except Exception as e:  # noqa: BLE001 - 单个订阅失败不能拖垮整批推送
+            logger.warning(f"[MusicUID] 签到结果推送失败：{e}")
+            continue
+        sent += 1
+    return sent
+
+
+@sv_task.on_fullmatch(("开启点歌签到推送", "订阅点歌签到"), block=True, to_ai="订阅每日网易云签到结果推送")
+async def subscribe_task_notice(bot: Bot, ev: Event) -> None:
+    """订阅每日签到结果推送。"""
+    if not is_login_authorized(ev):
+        await bot.send("❌ 权限不足：仅主人及登录白名单用户可订阅签到推送。")
+        return
+    await gs_subscribe.add_subscribe(
+        subscribe_type="session",
+        task_name=SUBSCRIBE_TASK,
+        event=ev,
+    )
+    await bot.send("✅ 已订阅每日签到结果推送；发送「关闭点歌签到推送」可取消")
+
+
+@sv_task.on_fullmatch(("关闭点歌签到推送", "取消点歌签到推送"), block=True, to_ai="取消每日网易云签到结果推送")
+async def unsubscribe_task_notice(bot: Bot, ev: Event) -> None:
+    """取消签到结果推送；取消不设权限门槛，避免换人后无法退订。"""
+    await gs_subscribe.delete_subscribe("session", SUBSCRIBE_TASK, ev)
+    await bot.send("❌ 已取消签到结果推送")
+
+
 async def _revive_suspended_accounts() -> list[str]:
     """复查挂起的账号，已续费有会员的就重新启用。
 
@@ -381,9 +431,16 @@ async def auto_daily_task_job() -> None:
         logger.warning(f"[MusicUID] 网易云每日任务部分失败：{'、'.join(failed)}")
     logger.info(f"[MusicUID] 网易云每日任务完成：{len(results)} 个账号")
 
+    report = format_multi_report(results)
+    pushed = await push_to_subscribers(report)
+    if pushed:
+        logger.info(f"[MusicUID] 签到结果已推送到 {pushed} 个订阅会话")
+
+    # 兼容旧配置：仍按群号推一份，并提示迁移到订阅
     target = music_config.get_config("netease_task_notify").data
     if target:
-        await notify_task_result(target, format_multi_report(results))
+        logger.warning("[MusicUID] netease_task_notify 已废弃，建议改用「开启点歌签到推送」")
+        await notify_task_result(target, report)
 
 
 @sv_task.on_fullmatch(

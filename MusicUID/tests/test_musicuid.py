@@ -2633,3 +2633,74 @@ def test_account_pool_concurrent_saves_keep_all(tmp_path: Path, monkeypatch: pyt
         thread.join()
 
     assert len(accounts.load_accounts("netease")) == 10
+
+
+def test_subscribe_task_notice_registers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """订阅命令走 gs_subscribe，session 类型同一会话只保留一条。"""
+    from MusicUID.MusicUID import musicuid_tasks as tasks_module
+
+    calls: list[dict[str, object]] = []
+    sent: list[object] = []
+
+    async def fake_add(**kwargs: object) -> None:
+        calls.append(kwargs)
+
+    class MockBot:
+        async def send(self, msg: object) -> None:
+            sent.append(msg)
+
+    monkeypatch.setattr(tasks_module.gs_subscribe, "add_subscribe", fake_add)
+    monkeypatch.setattr(tasks_module, "is_login_authorized", lambda ev: True)
+
+    ev = Event(user_id="1", user_pm=1, group_id="100")
+    asyncio.run(tasks_module.subscribe_task_notice(MockBot(), ev))
+
+    assert calls and calls[0]["subscribe_type"] == "session"
+    assert calls[0]["task_name"] == tasks_module.SUBSCRIBE_TASK
+    assert calls[0]["event"] is ev
+    assert "已订阅" in str(sent[0])
+
+
+def test_unsubscribe_task_notice_calls_delete(monkeypatch: pytest.MonkeyPatch) -> None:
+    from MusicUID.MusicUID import musicuid_tasks as tasks_module
+
+    calls: list[tuple[object, ...]] = []
+    sent: list[object] = []
+
+    async def fake_delete(*args: object) -> None:
+        calls.append(args)
+
+    class MockBot:
+        async def send(self, msg: object) -> None:
+            sent.append(msg)
+
+    monkeypatch.setattr(tasks_module.gs_subscribe, "delete_subscribe", fake_delete)
+    ev = Event(user_id="1", user_pm=1, group_id="100")
+    asyncio.run(tasks_module.unsubscribe_task_notice(MockBot(), ev))
+
+    assert calls == [("session", tasks_module.SUBSCRIBE_TASK, ev)]
+    assert "已取消" in str(sent[0])
+
+
+def test_push_to_subscribers_sends_all(monkeypatch: pytest.MonkeyPatch) -> None:
+    """一个订阅失败不能影响其他订阅。"""
+    from MusicUID.MusicUID import musicuid_tasks as tasks_module
+
+    sent: list[object] = []
+
+    class Sub:
+        def __init__(self, fail: bool = False) -> None:
+            self.fail = fail
+
+        async def send(self, text: str) -> None:
+            if self.fail:
+                raise RuntimeError("会话不可用")
+            sent.append(text)
+
+    async def fake_get(**kwargs: object) -> list[Sub]:
+        assert kwargs["task_name"] == tasks_module.SUBSCRIBE_TASK
+        return [Sub(), Sub(fail=True), Sub()]
+
+    monkeypatch.setattr(tasks_module.gs_subscribe, "get_subscribe", fake_get)
+    assert asyncio.run(tasks_module.push_to_subscribers("签到结果")) == 2
+    assert sent == ["签到结果", "签到结果"]
