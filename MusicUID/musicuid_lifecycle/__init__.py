@@ -5,10 +5,14 @@ from __future__ import annotations
 import sys
 import asyncio
 import importlib.util
+from pathlib import Path
+
+from PIL import Image
 
 from gsuid_core.aps import scheduler
 from gsuid_core.logger import logger
 from gsuid_core.server import on_core_start, on_core_shutdown
+from gsuid_core.status.plugin_status import register_status
 
 from ..utils.http import close_client
 from ..utils.fonts import register_bundled_fonts
@@ -173,3 +177,28 @@ async def release_resources() -> None:
     removed = clean_temp_files()
     if removed:
         logger.info(f"[MusicUID] 已清理 {removed} 个临时文件")
+
+
+_ICON_PATH = Path(__file__).parents[2] / "ICON.png"
+if _ICON_PATH.is_file():
+    with Image.open(_ICON_PATH) as _opened:
+        _ICON = _opened.convert("RGBA")
+else:
+    _ICON = Image.new("RGBA", (64, 64), (255, 255, 255, 0))
+
+
+async def get_account_num() -> int:
+    """账号池里的账号总数（只读本地 accounts.json）。"""
+    from ..utils.accounts import load_accounts
+
+    return sum(len(load_accounts(platform)) for platform in ("netease", "qq", "kugou"))
+
+
+async def get_active_num() -> int:
+    """启用中的账号数。"""
+    from ..utils.accounts import load_accounts
+
+    return sum(1 for platform in ("netease", "qq", "kugou") for item in load_accounts(platform) if item.active)
+
+
+register_status(_ICON, "MusicUID", {"账号总数": get_account_num, "启用账号": get_active_num})

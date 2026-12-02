@@ -2764,3 +2764,21 @@ def test_music_search_tool_returns_list_without_audio(monkeypatch: pytest.Monkey
 
     assert "未播放" in text
     assert "1. 晴天 - 周杰伦" in text
+
+
+def test_status_metrics_count_accounts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """状态指标只读本地账号池：总数与启用数分开统计。"""
+    from MusicUID.MusicUID import musicuid_lifecycle as lifecycle_module
+    from MusicUID.MusicUID.utils import accounts
+    from gsuid_core.status.plugin_status import plugins_status
+
+    class Acc:
+        def __init__(self, active: bool) -> None:
+            self.active = active
+
+    data = {"netease": [Acc(True), Acc(False)], "qq": [Acc(True)], "kugou": []}
+    monkeypatch.setattr(accounts, "load_accounts", lambda platform: data.get(platform, []))
+
+    assert asyncio.run(lifecycle_module.get_account_num()) == 3
+    assert asyncio.run(lifecycle_module.get_active_num()) == 2
+    assert "MusicUID" in plugins_status
