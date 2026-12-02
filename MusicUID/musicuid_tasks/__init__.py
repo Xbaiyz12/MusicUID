@@ -17,7 +17,7 @@ from ..utils.http import USER_AGENT, MusicRequestError, post_json
 from ..musicuid_card import send_text_card
 from ..musicuid_login import is_login_authorized
 from ..musicuid_config import music_config
-from ..utils.json_tools import to_obj, get_int, get_str, get_list
+from ..utils.json_tools import to_obj, get_int, get_obj, get_str, get_list
 from ..utils.provider.netease_crypto import weapi_form, weapi_cookie
 
 sv_task = SV("音乐任务", priority=3)
@@ -28,6 +28,8 @@ _SIGN_URL = "https://music.163.com/weapi/point/dailyTask"
 # 待领取列表：已完成的每日任务会带着 userTaskId 出现在这里
 _TODO_URL = "https://music.163.com/weapi/usertool/task/todo/query"
 _RECEIVE_URL = "https://music.163.com/weapi/usertool/task/point/receive"
+# 云贝余额：回执里带上它，用户才看得出签到到底有没有入账
+_BALANCE_URL = "https://music.163.com/weapi/yunbei/balance"
 
 # 签到与领取的日上限，避免异常重试把接口打爆
 _MAX_CLAIM_PER_RUN = 20
@@ -56,6 +58,7 @@ class NeteaseTaskResult:
         sign_message: 签到环节的可读回执。
         claimed: 本次领取到的任务奖励。
         claimed_known: 是否成功读到了待领取列表。
+        balance: 云贝余额；读不到时为 ``None``。
     """
 
     ok: bool
@@ -63,6 +66,7 @@ class NeteaseTaskResult:
     sign_message: str
     claimed: tuple[ClaimedTask, ...]
     claimed_known: bool
+    balance: int | None = None
 
 
 async def _post_weapi(url: str, payload: dict[str, object], cookie: str) -> dict[str, object]:
@@ -104,6 +108,28 @@ async def _sign(cookie: str) -> tuple[int, str]:
     if code == 200:
         return 0, raw_msg or "签到完成，但服务端没有返回云贝数"
     return 0, raw_msg or f"签到失败（code={code}）"
+
+
+async def _balance(cookie: str) -> int | None:
+    """读取云贝余额。
+
+    回执里不带余额时，用户只看到「暂无可领取」会以为任务没跑，所以顺手读一下。
+
+    Args:
+        cookie: 已拼好的 Cookie 头。
+
+    Returns:
+        余额；接口异常或解析不出数字时返回 ``None``。
+    """
+    try:
+        data = await _post_weapi(_BALANCE_URL, {}, cookie)
+    except MusicRequestError:
+        return None
+    raw = get_str(get_obj(data, "data"), "balance")
+    try:
+        return int(float(raw))
+    except (TypeError, ValueError):
+        return None
 
 
 async def _claim(cookie: str) -> tuple[ClaimedTask, ...]:
@@ -172,9 +198,10 @@ async def _run_for_cookie(cookie: str) -> NeteaseTaskResult:
     try:
         point, message = await _sign(cookie)
         claimed = await _claim(cookie)
+        balance = await _balance(cookie)
     except MusicRequestError as e:
         return NeteaseTaskResult(False, 0, f"请求失败：{e}", (), False)
-    return NeteaseTaskResult(True, point, message, claimed, True)
+    return NeteaseTaskResult(True, point, message, claimed, True, balance)
 
 
 async def run_all_netease_tasks() -> list[tuple[str, NeteaseTaskResult]]:
@@ -196,6 +223,8 @@ def format_task_report(result: NeteaseTaskResult) -> str:
         多行文本。
     """
     lines = ["【网易云每日任务】", f"• 签到：{result.sign_message}"]
+    if result.balance is not None:
+        lines.append(f"• 云贝余额：{result.balance}")
     if not result.claimed_known:
         lines.append("• 云贝领取：未能读取待领取列表")
     elif result.claimed:
@@ -203,8 +232,8 @@ def format_task_report(result: NeteaseTaskResult) -> str:
         lines.append(f"• 云贝领取：{len(result.claimed)} 项，共 +{total}")
         lines.extend(f"   - {item.name} +{item.point}" for item in result.claimed)
     else:
-        lines.append("• 云贝领取：暂无可领取的云贝")
-        lines.append("  （听歌时长类任务只认网易云客户端播放，机器人点歌不计入）")
+        lines.append("• 云贝领取：今天没有已完成待领取的任务")
+        lines.append("  （分享歌曲、听小众歌曲、浏览会员中心都要在 App 里手动做）")
     lines.append("")
     lines.append("💡 只做签到与领取，不刷听歌时长等动作")
     return "\n".join(lines)

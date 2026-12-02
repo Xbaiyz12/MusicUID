@@ -1355,14 +1355,20 @@ def test_netease_task_report_format() -> None:
         sign_message="签到成功，云贝 +2",
         claimed=(ClaimedTask(name="听音乐30分钟", point=300),),
         claimed_known=True,
+        balance=38319,
     )
     text = format_task_report(result)
     assert "签到成功，云贝 +2" in text
+    assert "云贝余额：38319" in text
     assert "共 +300" in text
     assert "听音乐30分钟 +300" in text
 
     empty = NeteaseTaskResult(ok=True, sign_point=0, sign_message="重复签到", claimed=(), claimed_known=True)
-    assert "暂无可领取的云贝" in format_task_report(empty)
+    empty_text = format_task_report(empty)
+    assert "今天没有已完成待领取的任务" in empty_text
+    assert "App 里手动做" in empty_text
+    # 读不到余额时不能凭空编一个数字出来
+    assert "云贝余额" not in empty_text
 
     unknown = NeteaseTaskResult(
         ok=False, sign_point=0, sign_message="未配置网易云 Cookie", claimed=(), claimed_known=False
