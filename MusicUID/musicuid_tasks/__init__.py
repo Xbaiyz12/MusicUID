@@ -201,6 +201,9 @@ async def _run_for_cookie(cookie: str) -> NeteaseTaskResult:
         balance = await _balance(cookie)
     except MusicRequestError as e:
         return NeteaseTaskResult(False, 0, f"请求失败：{e}", (), False)
+    # 报告只发到群里，日志里留一份明细才能回溯「哪天没领到」
+    detail = "、".join(f"{item.name}+{item.point}" for item in claimed) or "无"
+    logger.info(f"[MusicUID] 网易云任务：签到 {message}；领取 {detail}；余额 {balance}")
     return NeteaseTaskResult(True, point, message, claimed, True, balance)
 
 
@@ -234,6 +237,7 @@ def format_task_report(result: NeteaseTaskResult) -> str:
     else:
         lines.append("• 云贝领取：今天没有已完成待领取的任务")
         lines.append("  （分享歌曲、听小众歌曲、浏览会员中心都要在 App 里手动做）")
+        lines.append("  网易云已不提供听歌类云贝任务，听多久都不会再产生可领云贝")
     lines.append("")
     lines.append("💡 只做签到与领取，不刷听歌时长等动作")
     return "\n".join(lines)
