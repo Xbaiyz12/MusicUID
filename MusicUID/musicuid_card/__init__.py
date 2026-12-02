@@ -177,16 +177,15 @@ async def _inline_covers(rows: list[dict[str, object]]) -> None:
         if not isinstance(url, str) or not url.startswith("http"):
             return
         async with sem:
+            reserved = min(MAX_COVER_BYTES, budget["bytes"])
+            if reserved <= 0:
+                row["cover"] = ""
+                return
             try:
-                # 封面 URL 可能来自不可信的第三方音源，走 fetch_bytes_checked：
-                # 逐跳跟随重定向并每跳校验主机，不会被打到内网地址。
-                content, mime = await fetch_bytes_checked(url, 3.0)
-                size = len(content)
-                if size > MAX_COVER_BYTES or size > budget["bytes"]:
-                    logger.debug(f"[MusicUID] 封面过大或超出总量预算已跳过（{size} bytes）")
-                    row["cover"] = ""
-                    return
-                budget["bytes"] -= size
+                # 先按预算传入上限：Content-Length 超限会在下载前直接拒绝，
+                # 没有 Content-Length 时也会在流式读取中随时中断，避免拉大图
+                content, mime = await fetch_bytes_checked(url, 3.0, max_bytes=reserved)
+                budget["bytes"] -= len(content)
                 row["cover"] = f"data:{mime};base64,{base64.b64encode(content).decode()}"
             except Exception as e:  # noqa: BLE001
                 logger.debug(f"[MusicUID] 封面内联失败（{url[:60]}）：{e}")

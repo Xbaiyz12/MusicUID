@@ -1763,15 +1763,16 @@ def test_deliver_audio_renames_before_metadata_and_send(
     payload = b"fLaC" + b"\x00" * (delivery.MIN_AUDIO_BYTES + 64)
     metadata_paths: list[Path] = []
 
-    async def fake_download(*args: object, **kwargs: object) -> bytes:
-        return payload
+    async def fake_download(url: str, path: Path, timeout: float, max_bytes: int) -> int:
+        path.write_bytes(payload)
+        return len(payload)
 
     async def fake_meta(path: Path, song: SongInfo) -> bool:
         metadata_paths.append(path)
         return True
 
     monkeypatch.setattr(delivery, "TEMP_PATH", tmp_path)
-    monkeypatch.setattr(delivery, "download", fake_download)
+    monkeypatch.setattr(delivery, "download_to_file", fake_download)
     monkeypatch.setattr(delivery, "detect_audio_suffix", lambda path: ".flac")
     monkeypatch.setattr(delivery, "write_song_meta", fake_meta)
     monkeypatch.setattr(delivery, "_schedule_cleanup", lambda path, keep_sec: None)
@@ -1816,10 +1817,10 @@ def test_deliver_audio_skips_download_when_voice_and_file_are_off(monkeypatch: p
     """Only the card switch on should not trigger an audio download."""
     from MusicUID.MusicUID.utils import delivery
 
-    async def boom(*args: object, **kwargs: object) -> bytes:
+    async def boom(*args: object, **kwargs: object) -> int:
         raise AssertionError("voice/file off should skip download")
 
-    monkeypatch.setattr(delivery, "download", boom)
+    monkeypatch.setattr(delivery, "download_to_file", boom)
 
     class FakeBot:
         bot_id = "onebot"
@@ -1845,6 +1846,47 @@ def test_deliver_audio_skips_download_when_voice_and_file_are_off(monkeypatch: p
         )
     )
     assert reason == ""
+
+
+def test_download_to_file_rejects_declared_oversize(
+    tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Content-Length 超限时在读取响应体前就拒绝，避免为超大文件建流。"""
+    from MusicUID.MusicUID.utils import http
+
+    class FakeHeaders(dict[str, str]):
+        pass
+
+    class FakeResponse:
+        is_redirect = False
+        headers = FakeHeaders({"content-length": str(10 * 1024 * 1024), "content-type": "audio/mpeg"})
+
+        def raise_for_status(self) -> None:
+            return None
+
+        async def aiter_bytes(self, size: int) -> object:
+            yield b"x"
+
+    class FakeStream:
+        async def __aenter__(self) -> FakeResponse:
+            return FakeResponse()
+
+        async def __aexit__(self, *args: object) -> bool:
+            return False
+
+    class FakeClient:
+        def stream(self, *args: object, **kwargs: object) -> FakeStream:
+            return FakeStream()
+
+    async def fake_private(url: str) -> bool:
+        return False
+
+    monkeypatch.setattr(http, "get_client", lambda: FakeClient())
+    monkeypatch.setattr(http, "points_to_private_host", fake_private)
+
+    target = tmp_path / "audio.part"
+    with pytest.raises(http.MusicRequestError, match="体积上限"):
+        asyncio.run(http.download_to_file("https://example.com/a.mp3", target, 5, 1024 * 1024))
 
 
 def test_music_card_is_off_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2228,7 +2270,7 @@ def test_play_song_card_only_sends_card_without_audio(monkeypatch: pytest.Monkey
     sent: list[object] = []
     cards: list[SongInfo] = []
 
-    async def no_download(*args: object, **kwargs: object) -> bytes:
+    async def no_download(*args: object, **kwargs: object) -> int:
         raise AssertionError("card-only mode should not download audio")
 
     async def fake_card(bot: object, song: SongInfo, audio_url: str) -> bool:
@@ -2249,7 +2291,7 @@ def test_play_song_card_only_sends_card_without_audio(monkeypatch: pytest.Monkey
         async def send(self, message: object) -> None:
             sent.append(message)
 
-    monkeypatch.setattr(delivery, "download", no_download)
+    monkeypatch.setattr(delivery, "download_to_file", no_download)
     monkeypatch.setattr(musicuid_play, "send_music_card", fake_card)
     monkeypatch.setattr(
         musicuid_play,

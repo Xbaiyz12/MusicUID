@@ -4,8 +4,9 @@ import socket
 import asyncio
 import ipaddress
 from typing import Final
+from pathlib import Path
 from urllib.parse import urljoin, urlparse, parse_qsl, urlencode, urlunparse
-from collections.abc import Mapping
+from collections.abc import Mapping, Callable, Awaitable
 
 import httpx
 
@@ -14,6 +15,9 @@ USER_AGENT: Final[str] = (
 )
 
 DEFAULT_TIMEOUT: Final[float] = 20.0
+
+# 流式下载的分块大小：小到能及时卡住超限内容，又不至于每 4KB 就过一次线程
+_CHUNK_SIZE: Final[int] = 64 * 1024
 
 # 判定「内网 / 环回 / 链路本地」用的显式网段。刻意不用 ``ip.is_private``：
 # 它会把 RFC 2544 的 198.18.0.0/15（本地代理 / VPN 常用的 fake-IP 段）也算进去，
@@ -242,61 +246,136 @@ async def get_location(url: str) -> tuple[int, str]:
     return res.status_code, res.headers.get("location", "")
 
 
-async def _get_checked(url: str, timeout: float) -> httpx.Response:
-    """GET 一个不可信 URL，手动逐跳跟随重定向，每一跳都校验主机。
+ChunkSink = Callable[[bytes], Awaitable[None]]
+
+
+def _content_length(headers: httpx.Headers) -> int | None:
+    """读取 Content-Length；缺失或不是纯数字时返回 ``None``。"""
+    raw = headers.get("content-length")
+    if raw is None or not raw.strip().isdigit():
+        return None
+    return int(raw.strip())
+
+
+def _too_large(max_bytes: int) -> MusicRequestError:
+    """构造统一的超限错误，避免调用方各自拼文案。"""
+    limit_mb = max(1, max_bytes // (1024 * 1024))
+    return MusicRequestError(f"下载失败：内容超过体积上限（{limit_mb}MB）")
+
+
+async def _stream_checked(url: str, timeout: float, sink: ChunkSink, max_bytes: int | None) -> str:
+    """逐跳校验主机，把响应体分块交给 sink，并返回 content-type。
 
     共享 client 默认跟随重定向，若只在入口校验主机，攻击者用 302 指向 127.0.0.1
-    即可绕过。这里改为手动跟随，逐跳校验。
+    即可绕过。这里手动跟随，每一跳都重新校验；同时用流式读取避免整包进内存。
 
     Args:
         url: 待请求的绝对 URL。
         timeout: 单跳超时（秒）。
+        sink: 收到一块内容时调用的异步写入器。
+        max_bytes: 体积上限；``None`` 表示不限制（仅用于很小的响应）。
 
     Returns:
-        最终（未重定向）的响应。
+        响应的 content-type，可能为空串。
 
     Raises:
-        MusicRequestError: 目标指向内网 / 不可解析，或重定向次数过多。
+        MusicRequestError: 目标不可信、超限、传输失败或返回空内容。
     """
     client = get_client()
     current = url
     for _ in range(_MAX_REDIRECTS + 1):
         if await points_to_private_host(current):
             raise MusicRequestError(f"请求被拒：目标指向内网地址（{clean_url_for_log(current)}）")
-        res = await client.get(current, timeout=httpx.Timeout(timeout), follow_redirects=False)
-        if not res.is_redirect:
-            return res
-        location = res.headers.get("location")
-        if not location:
-            return res
-        current = urljoin(current, location)
+        try:
+            async with client.stream(
+                "GET",
+                current,
+                timeout=httpx.Timeout(timeout),
+                follow_redirects=False,
+            ) as res:
+                if res.is_redirect:
+                    location = res.headers.get("location")
+                    if not location:
+                        raise MusicRequestError(f"下载失败：重定向缺少目标（{clean_url_for_log(current)}）")
+                    current = urljoin(current, location)
+                    continue
+                res.raise_for_status()
+                declared = _content_length(res.headers)
+                if max_bytes is not None and declared is not None and declared > max_bytes:
+                    raise _too_large(max_bytes)
+                total = 0
+                async for chunk in res.aiter_bytes(_CHUNK_SIZE):
+                    total += len(chunk)
+                    if max_bytes is not None and total > max_bytes:
+                        raise _too_large(max_bytes)
+                    await sink(chunk)
+                if total == 0:
+                    raise MusicRequestError("下载失败：返回内容为空")
+                return res.headers.get("content-type", "").split(";")[0].strip()
+        except httpx.HTTPError as e:
+            raise MusicRequestError(f"下载失败（{clean_url_for_log(url)}）：{e}") from e
     raise MusicRequestError(f"请求被拒：重定向次数过多（{clean_url_for_log(url)}）")
 
 
-async def fetch_bytes_checked(url: str, timeout: float) -> tuple[bytes, str]:
+async def fetch_bytes_checked(url: str, timeout: float, max_bytes: int | None = None) -> tuple[bytes, str]:
     """下载不可信 URL 的原始字节与内容类型。
 
     Args:
         url: 待请求的绝对 URL。
         timeout: 单跳超时（秒）。
+        max_bytes: 体积上限；封面等小资源务必传入。
 
     Returns:
         ``(响应体, content-type)``；content-type 缺失时回退 ``image/jpeg``。
 
     Raises:
-        MusicRequestError: 目标不可信、传输失败或返回错误状态码。
+        MusicRequestError: 目标不可信、超限、传输失败或返回错误状态码。
     """
+    chunks: list[bytes] = []
+
+    async def sink(chunk: bytes) -> None:
+        chunks.append(chunk)
+
+    mime = await _stream_checked(url, timeout, sink, max_bytes)
+    return b"".join(chunks), mime or "image/jpeg"
+
+
+async def download_to_file(url: str, path: Path, timeout: float, max_bytes: int) -> int:
+    """把不可信 URL 的响应流式写入文件，超过上限立即中断。
+
+    音频（尤其无损档）动辄上百 MB，先整包读进内存会造成并发点歌时的内存尖峰，
+    所以这里边下边写；失败时由调用方删除残留的半成品文件。
+
+    Args:
+        url: 待请求的绝对 URL。
+        path: 目标临时文件。
+        timeout: 单跳超时（秒）。
+        max_bytes: 体积上限（字节）。
+
+    Returns:
+        实际写入的字节数。
+
+    Raises:
+        MusicRequestError: 目标不可信、超限、传输失败或返回空内容。
+    """
+    await asyncio.to_thread(path.parent.mkdir, parents=True, exist_ok=True)
+    handle = await asyncio.to_thread(path.open, "wb")
+    total = 0
+
+    async def sink(chunk: bytes) -> None:
+        nonlocal total
+        await asyncio.to_thread(handle.write, chunk)
+        total += len(chunk)
+
     try:
-        res = await _get_checked(url, timeout)
-        res.raise_for_status()
-    except httpx.HTTPError as e:
-        raise MusicRequestError(f"下载失败（{clean_url_for_log(url)}）：{e}") from e
-    mime = res.headers.get("content-type", "").split(";")[0].strip() or "image/jpeg"
-    return res.content, mime
+        await _stream_checked(url, timeout, sink, max_bytes)
+    finally:
+        await asyncio.to_thread(handle.close)
+    return total
 
 
 async def download(url: str, timeout: float) -> bytes:
-    """Download raw bytes (audio files) from a CDN URL.
+    """Download raw bytes from a CDN URL (用于很小的响应，音频请用 download_to_file)。
 
     这里的 URL 可能来自不可信的自建音源，因此走 :func:`fetch_bytes_checked`：
     手动逐跳跟随重定向并逐跳校验主机，避免被 302 到内网。

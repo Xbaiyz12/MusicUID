@@ -11,7 +11,7 @@ from gsuid_core.logger import logger
 from gsuid_core.models import Message
 from gsuid_core.segment import MessageSegment
 
-from .http import download
+from .http import MusicRequestError, download_to_file
 from .provider import SongInfo
 from .resource.RESOURCE_PATH import TEMP_PATH
 
@@ -411,20 +411,23 @@ async def deliver_audio(
         return ""
     # 先落成中性临时文件，识别真实容器后再改名；后续发送与转语音都用真实后缀
     temp_path = TEMP_PATH / f"{uuid4().hex}.part"
+    # 硬上限：语音上限的 3 倍，且不超过 200MB；流式落盘，超限立即中断
+    max_bytes = min(voice_max_mb * 3, 200) * 1024 * 1024
     try:
-        payload = await download(audio_url, timeout)
-    except Exception as e:
+        downloaded_size = await download_to_file(audio_url, temp_path, timeout, max_bytes)
+    except MusicRequestError as e:
+        temp_path.unlink(missing_ok=True)
         logger.warning(f"[MusicUID] 音频下载失败：{e}")
+        return f"音频下载失败：{e}"
+    except Exception as e:  # noqa: BLE001 - 下载异常必须清掉残留临时文件
+        temp_path.unlink(missing_ok=True)
+        logger.warning(f"[MusicUID] 音频下载异常：{e}")
         return "音频下载失败，可能该歌曲无版权或接口受限"
 
-    # 无版权曲目的外链只返回很小的占位响应，不该当成歌曲下发（先判体积再落盘）
-    if len(payload) < MIN_AUDIO_BYTES:
+    # 无版权曲目的外链只返回很小的占位响应，不该当成歌曲下发
+    if downloaded_size < MIN_AUDIO_BYTES:
+        temp_path.unlink(missing_ok=True)
         return "音频下载失败：该歌曲可能无版权或需要 VIP"
-    try:
-        await asyncio.to_thread(temp_path.write_bytes, payload)
-    except OSError as e:
-        logger.warning(f"[MusicUID] 音频落盘失败：{e}")
-        return "音频下载失败：临时文件写入失败"
     suffix = await asyncio.to_thread(detect_audio_suffix, temp_path)
     if not suffix:
         temp_path.unlink(missing_ok=True)
@@ -444,14 +447,14 @@ async def deliver_audio(
     # 压到多低由时长与体积上限算出来，不做一刀切，否则控制台里的音质档位白设
     voice_path = audio_path
     limit_bytes = voice_max_mb * 1024 * 1024
-    if send_voice and len(payload) > limit_bytes:
+    if send_voice and downloaded_size > limit_bytes:
         target_kbps = pick_voice_bitrate(voice_bitrate, limit_bytes, song.duration_sec)
         keep_stereo = target_kbps >= STEREO_MIN_KBPS
         compressed = await compress_for_voice(audio_path, target_kbps, keep_stereo)
         if compressed is not None:
             voice_path = compressed
             logger.info(
-                f"[MusicUID] 语音压缩 {len(payload)} → {compressed.stat().st_size} bytes"
+                f"[MusicUID] 语音压缩 {downloaded_size} → {compressed.stat().st_size} bytes"
                 f"（{target_kbps}kbps {'立体声' if keep_stereo else '单声道'}，"
                 f"源音频超过 {voice_max_mb}MB 语音上限）"
             )
@@ -503,7 +506,7 @@ async def deliver_audio(
     sent_size = voice_path.stat().st_size if voice_path.exists() else 0
     logger.info(
         f"[MusicUID] 已下发 {song.platform} 歌曲 {song.name}"
-        f"（下载 {len(payload)} bytes，语音发出 {sent_size} bytes"
+        f"（下载 {downloaded_size} bytes，语音发出 {sent_size} bytes"
         f"{'，已压缩' if voice_path != audio_path else ''}，"
         f"语音{'成功' if voice_ok else ('失败' if send_voice else '未启用')}，"
         f"文件{'成功' if file_ok else ('失败' if send_file else '未启用')}）"
