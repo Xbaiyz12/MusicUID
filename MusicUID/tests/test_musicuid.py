@@ -2704,3 +2704,63 @@ def test_push_to_subscribers_sends_all(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(tasks_module.gs_subscribe, "get_subscribe", fake_get)
     assert asyncio.run(tasks_module.push_to_subscribers("签到结果")) == 2
     assert sent == ["签到结果", "签到结果"]
+
+
+def test_format_search_text_marks_unplayed_and_indexes() -> None:
+    """AI 拿到的列表要带连续编号、平台、时长、VIP 和「未播放」。"""
+    from MusicUID.MusicUID import musicuid_play
+
+    results = [
+        musicuid_play.PlatformResult(
+            platform="qq",
+            songs=[
+                SongInfo(platform="qq", song_id="MID1", name="晴天", singers="周杰伦", duration_sec=269, payplay=True)
+            ],
+        ),
+        musicuid_play.PlatformResult(
+            platform="netease",
+            songs=[SongInfo(platform="netease", song_id="186016", name="晴天", singers="某翻唱", duration_sec=192)],
+        ),
+        musicuid_play.PlatformResult(platform="kugou", error="超时"),
+    ]
+    text = musicuid_play._format_search_text("晴天", results)
+
+    assert "未播放" in text
+    assert "1. 晴天 - 周杰伦 | QQ音乐 | 04:29 | VIP | id=MID1" in text
+    assert "2. 晴天 - 某翻唱 | 网易云音乐 | 03:12 | 免费 | id=186016" in text
+    assert "酷狗音乐：搜索失败（超时）" in text
+
+
+def test_ai_return_search_records_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    from MusicUID.MusicUID import musicuid_play
+
+    recorded: list[str] = []
+    monkeypatch.setattr(musicuid_play, "ai_return", recorded.append)
+    results = [
+        musicuid_play.PlatformResult(
+            platform="qq",
+            songs=[SongInfo(platform="qq", song_id="1", name="晴天", singers="周杰伦")],
+        )
+    ]
+
+    musicuid_play._ai_return_search("晴天", results)
+
+    assert recorded and "未播放" in recorded[0]
+    assert "晴天 - 周杰伦" in recorded[0]
+
+
+def test_music_search_tool_returns_list_without_audio(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AI 工具只返回列表，不触发音频下发。"""
+    from MusicUID.MusicUID import musicuid_play
+
+    async def fake_search(platform: str, keyword: str) -> musicuid_play.PlatformResult:
+        return musicuid_play.PlatformResult(
+            platform=platform,
+            songs=[SongInfo(platform=platform, song_id="1", name="晴天", singers="周杰伦")],
+        )
+
+    monkeypatch.setattr(musicuid_play, "search_platform", fake_search)
+    text = asyncio.run(musicuid_play.music_search_tool("晴天"))
+
+    assert "未播放" in text
+    assert "1. 晴天 - 周杰伦" in text

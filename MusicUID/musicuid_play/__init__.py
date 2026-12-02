@@ -9,7 +9,10 @@ from gsuid_core.sv import SV
 from gsuid_core.bot import Bot
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
+from gsuid_core.ai_core.models import KnowledgePoint
 from gsuid_core.utils.cooldown import cooldown_tracker
+from gsuid_core.ai_core.register import ai_alias, ai_tools, ai_entity
+from gsuid_core.ai_core.trigger_bridge import ai_return
 
 from .session import get_session, save_session
 from ..utils.http import MusicRequestError
@@ -50,6 +53,61 @@ def cooldown_remaining(ev: Event, action: str, multiplier: float = 1.0) -> int:
     seconds = max(1, int(base * multiplier))
     key = f"MusicUID:{ev.user_id}:{action}"
     return seconds if cooldown_tracker.is_on_cooldown(key, cooldown=seconds) else 0
+
+
+def _format_search_text(keyword: str, results: list[PlatformResult]) -> str:
+    """把多平台搜索结果整理成 AI 可读文本，并明确标注「未播放」。
+
+    Args:
+        keyword: 用户搜索的关键词。
+        results: 各平台的搜索结果。
+
+    Returns:
+        多行文本，编号与卡片上的序号一致。
+    """
+    lines = [f"搜索《{keyword}》结果（未播放）："]
+    index = 0
+    for result in results:
+        if result.error:
+            lines.append(f"- {result.display_name}：搜索失败（{result.error}）")
+            continue
+        for song in result.songs:
+            index += 1
+            vip = "VIP" if song.payplay else "免费"
+            duration = song.duration_text or "未知时长"
+            lines.append(
+                f"{index}. {song.name} - {song.singers} | {result.display_name} | "
+                f"{duration} | {vip} | id={song.song_id}"
+            )
+    if index == 0:
+        lines.append("没有搜到相关歌曲")
+    return "\n".join(lines)
+
+
+def _ai_return_search(keyword: str, results: list[PlatformResult]) -> None:
+    """把搜索结果摘要交给 AI；用户直接触发时静默。"""
+    try:
+        ai_return(_format_search_text(keyword, results))
+    except Exception as e:  # noqa: BLE001 - 观测性代码不能影响点歌
+        logger.warning(f"[MusicUID] ai_return 搜索结果提取失败：{e}")
+
+
+def _ai_return_play(song: SongInfo, delivered: bool) -> None:
+    """把本次播放结果交给 AI，明确写「已下发 / 未下发音频」。"""
+    try:
+        state = "已下发音频" if delivered else "未下发音频"
+        platform = get_provider(song.platform).display_name
+        ai_return(f"播放结果：{song.name} - {song.singers} | {platform} | {state}")
+    except Exception as e:  # noqa: BLE001 - 观测性代码不能影响播放
+        logger.warning(f"[MusicUID] ai_return 播放结果提取失败：{e}")
+
+
+def _ai_return_lyric(song: SongInfo, body: str) -> None:
+    """把歌词摘要交给 AI，避免把整首歌词塞进上下文。"""
+    try:
+        ai_return(f"歌词：{song.name} - {song.singers}\n{body.strip()[:600]}")
+    except Exception as e:  # noqa: BLE001 - 观测性代码不能影响歌词发送
+        logger.warning(f"[MusicUID] ai_return 歌词提取失败：{e}")
 
 
 def default_platform() -> str:
@@ -190,6 +248,7 @@ async def play_song(bot: Bot, song: SongInfo) -> None:
             await asyncio.gather(card_task, return_exceptions=True)
     if result:
         await bot.send(result)
+    _ai_return_play(song, delivered=bool(send_voice or send_file) and not result)
 
 
 async def _send_card_quietly(bot: Bot, song: SongInfo, audio_url: str) -> bool:
@@ -232,6 +291,7 @@ async def song_request(bot: Bot, ev: Event) -> None:
         results = [await search_platform(platform, keyword)]
     else:
         results = list(await asyncio.gather(*(search_platform(p, keyword) for p in SEARCH_ORDER)))
+    _ai_return_search(keyword, results)
     merged = [song for result in results for song in result.songs]
     if merged:
         # 编号全平台连续，会话里存合并后的列表即可让 听N 直接命中
@@ -239,7 +299,7 @@ async def song_request(bot: Bot, ev: Event) -> None:
     await send_song_list(bot, keyword, results, "听1")
 
 
-@sv_song_request.on_command(("播放", "点播"), to_ai="搜索指定歌曲并直接播放第一首")
+@sv_song_request.on_command(("播放", "点播"))
 async def song_play(bot: Bot, ev: Event) -> None:
     """搜索并直接播放第一首结果。
 
@@ -266,7 +326,7 @@ async def song_play(bot: Bot, ev: Event) -> None:
     await play_song(bot, songs[0])
 
 
-@sv_song_pick.on_regex(r"^听\s*(?P<index>\d+)$", block=True, to_ai="播放点歌列表中的指定序号歌曲")
+@sv_song_pick.on_regex(r"^听\s*(?P<index>\d+)$", block=True)
 async def song_pick(bot: Bot, ev: Event) -> None:
     """播放当前列表中的第 N 首歌曲。
 
@@ -313,6 +373,80 @@ async def song_lyric(bot: Bot, ev: Event) -> None:
         await bot.send(f"《{songs[0].name}》暂无歌词（{get_provider(platform).display_name}）")
         return
     body = lyrics.strip()
+    _ai_return_lyric(songs[0], body)
     if len(body) > LYRIC_LIMIT:
         body = body[:LYRIC_LIMIT] + "\n……（歌词过长已截断）"
     await send_text_card(bot, f"🎵 {songs[0].name} - {songs[0].singers}\n\n{body}", "歌词")
+
+
+@ai_tools(
+    category="common",
+    capability_domain="音乐点歌",
+    covers=["音乐搜索", "点歌", "歌曲列表", "歌手", "歌单", "网易云", "QQ音乐", "酷狗"],
+    aliases=["音乐·点歌", "音乐·搜歌", "音乐·找歌"],
+    brief="按关键词搜索网易云/QQ音乐/酷狗歌曲并返回列表，不自动播放",
+)
+async def music_search_tool(keyword: str, platform: str = "") -> str:
+    """搜索歌曲并返回结构化列表（不会自动发音频）。
+
+    当用户想听歌、找歌、问某首歌在哪个平台、或要求推荐歌曲时调用。
+    调用后把列表告诉用户，由用户回复「听N」再播放。
+
+    Args:
+        keyword: 歌名或「歌手 歌名」，例如 "晴天"、"周杰伦 晴天"
+        platform: 可选，netease / qq / kugou；留空则三平台都搜
+    """
+    key = resolve_platform(platform) if platform else ""
+    platforms = (key,) if key else SEARCH_ORDER
+    results = [await search_platform(p, keyword) for p in platforms]
+    return _format_search_text(keyword, results)
+
+
+@ai_tools(
+    category="default",
+    capability_domain="音乐歌词",
+    covers=["歌词", "歌曲歌词", "查歌词"],
+    aliases=["音乐·查歌词", "音乐·歌词"],
+    brief="查询指定歌曲的歌词文本",
+)
+async def music_lyric_tool(keyword: str, platform: str = "") -> str:
+    """查询歌曲歌词。
+
+    Args:
+        keyword: 歌名或「歌手 歌名」
+        platform: 可选，netease / qq / kugou，留空用默认平台
+    """
+    key = resolve_platform(platform) if platform else default_platform()
+    if not key:
+        key = default_platform()
+    try:
+        songs = await search_songs(key, keyword)
+        if not songs:
+            return f"没有搜到「{keyword}」相关的歌曲"
+        lyrics = await get_provider(key).lyric(songs[0])
+    except MusicRequestError as e:
+        return f"歌词查询失败：{e}"
+    if not lyrics.strip():
+        return f"《{songs[0].name}》暂无歌词"
+    return f"《{songs[0].name}》- {songs[0].singers}\n{lyrics.strip()[:1200]}"
+
+
+ai_entity(
+    KnowledgePoint(
+        id="musicuid_commands",
+        plugin="MusicUID",
+        title="MusicUID 点歌插件使用指南",
+        content="""# MusicUID 点歌
+- 点歌 <关键词> / 点歌 QQ <关键词>：搜索并返回列表，编号全平台连续
+- 听N：播放当前列表第 N 首
+- 歌词 <关键词>：查询歌词
+- 音乐帮助：查看完整指令
+AI 触发点歌只返回列表，不会自动发音频；播放需用户回复「听N」。
+""",
+        tags=["MusicUID", "点歌", "音乐", "帮助"],
+    )
+)
+
+ai_alias("网易云音乐", ["网易云", "云音乐", "netease", "wyy"], scope="MusicUID")
+ai_alias("QQ音乐", ["QQ 音乐", "qq音乐", "腾讯音乐", "qq"], scope="MusicUID")
+ai_alias("酷狗音乐", ["酷狗", "kugou", "kg"], scope="MusicUID")
