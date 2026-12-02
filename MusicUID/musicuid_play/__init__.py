@@ -9,6 +9,7 @@ from gsuid_core.sv import SV
 from gsuid_core.bot import Bot
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
+from gsuid_core.utils.cooldown import cooldown_tracker
 
 from .session import get_session, save_session
 from ..utils.http import MusicRequestError
@@ -30,6 +31,25 @@ PLATFORM_TIP = "默认同时搜三个平台；也可只搜一个：点歌 QQ 晴
 
 # 未指定平台时的搜索顺序，与卡片上的分组顺序一致
 SEARCH_ORDER: Final[tuple[str, ...]] = ("netease", "qq", "kugou")
+
+
+def cooldown_remaining(ev: Event, action: str, multiplier: float = 1.0) -> int:
+    """返回本次操作还需等待的秒数；0 表示未命中冷却或冷却已关闭。
+
+    Args:
+        ev: 触发事件，用 user_id 区分用户。
+        action: 操作名，用于拼冷却 key。
+        multiplier: 在配置时长上的倍数，歌词用 2 倍。
+
+    Returns:
+        还需等待的秒数；未命中或配置为 0 时返回 0。
+    """
+    base = music_config.get_config("play_cooldown_sec").data
+    if base <= 0:
+        return 0
+    seconds = max(1, int(base * multiplier))
+    key = f"MusicUID:{ev.user_id}:{action}"
+    return seconds if cooldown_tracker.is_on_cooldown(key, cooldown=seconds) else 0
 
 
 def default_platform() -> str:
@@ -204,6 +224,10 @@ async def song_request(bot: Bot, ev: Event) -> None:
         await send_help(bot, ev)
         return
 
+    if (wait := cooldown_remaining(ev, "点歌")) > 0:
+        await bot.send(f"⏰ 点歌太频繁，{wait} 秒后再试")
+        return
+
     if platform:
         results = [await search_platform(platform, keyword)]
     else:
@@ -226,6 +250,9 @@ async def song_play(bot: Bot, ev: Event) -> None:
     platform, keyword = parse_platform(ev.text, default_platform())
     if not keyword:
         await bot.send(f"请输入歌名，例如：播放 晴天\n{PLATFORM_TIP}")
+        return
+    if (wait := cooldown_remaining(ev, "播放")) > 0:
+        await bot.send(f"⏰ 播放太频繁，{wait} 秒后再试")
         return
     try:
         songs = await search_songs(platform, keyword)
@@ -269,6 +296,9 @@ async def song_lyric(bot: Bot, ev: Event) -> None:
     platform, keyword = parse_platform(ev.text, default_platform())
     if not keyword:
         await bot.send(f"请输入歌名，例如：歌词 晴天\n{PLATFORM_TIP}")
+        return
+    if (wait := cooldown_remaining(ev, "歌词", 2.0)) > 0:
+        await bot.send(f"⏰ 歌词查询太频繁，{wait} 秒后再试")
         return
     try:
         songs = await search_songs(platform, keyword)

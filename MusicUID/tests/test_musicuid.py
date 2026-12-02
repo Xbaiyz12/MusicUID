@@ -1275,6 +1275,58 @@ def test_song_request_does_not_intercept_control_words(monkeypatch: pytest.Monke
     assert "🎵 MusicUID · 多平台点歌" in str(sent_messages[0])
 
 
+def test_cooldown_remaining_uses_plugin_namespace(monkeypatch: pytest.MonkeyPatch) -> None:
+    """冷却 key 必须带插件前缀，歌词按两倍时长；配置为 0 时关闭。"""
+    from MusicUID.MusicUID import musicuid_play
+
+    calls: list[tuple[str, float]] = []
+
+    class FakeTracker:
+        def is_on_cooldown(self, key: str, cooldown: float) -> bool:
+            calls.append((key, cooldown))
+            return True
+
+    monkeypatch.setattr(musicuid_play, "cooldown_tracker", FakeTracker())
+    monkeypatch.setattr(musicuid_play.music_config, "get_config", lambda name: SimpleNamespace(data=5))
+    ev = Event(user_id="42", user_pm=1)
+    assert musicuid_play.cooldown_remaining(ev, "点歌") == 5
+    assert musicuid_play.cooldown_remaining(ev, "歌词", 2.0) == 10
+    assert calls == [("MusicUID:42:点歌", 5), ("MusicUID:42:歌词", 10)]
+
+    monkeypatch.setattr(musicuid_play.music_config, "get_config", lambda name: SimpleNamespace(data=0))
+    assert musicuid_play.cooldown_remaining(ev, "点歌") == 0
+
+
+def test_song_request_honours_cooldown(monkeypatch: pytest.MonkeyPatch) -> None:
+    """命中冷却时直接提示，不发起搜索请求。"""
+    from MusicUID.MusicUID import musicuid_play
+
+    sent_messages: list[object] = []
+    searched: list[str] = []
+
+    class FakeTracker:
+        def is_on_cooldown(self, key: str, cooldown: float) -> bool:
+            return True
+
+    class MockBot:
+        async def send(self, msg: object) -> None:
+            sent_messages.append(msg)
+
+    async def fake_search(platform: str, keyword: str) -> musicuid_play.PlatformResult:
+        searched.append(keyword)
+        return musicuid_play.PlatformResult(platform=platform, songs=[])
+
+    monkeypatch.setattr(musicuid_play, "cooldown_tracker", FakeTracker())
+    monkeypatch.setattr(musicuid_play, "search_platform", fake_search)
+    monkeypatch.setattr(musicuid_play.music_config, "get_config", lambda name: SimpleNamespace(data=5))
+
+    ev = Event(user_id="42", user_pm=1, text="晴天", command="点歌")
+    asyncio.run(musicuid_play.song_request(MockBot(), ev))
+
+    assert searched == []
+    assert "点歌太频繁" in str(sent_messages[0])
+
+
 def test_qq_cookie_direct_command(monkeypatch: pytest.MonkeyPatch) -> None:
     from MusicUID.MusicUID.musicuid_login import handle_set_cookie
     from MusicUID.MusicUID.musicuid_config import music_config
