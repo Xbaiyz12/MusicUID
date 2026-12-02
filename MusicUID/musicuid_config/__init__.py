@@ -67,10 +67,11 @@ CONFIG_DEFAULT: Dict[str, GSC] = {
     ),
     "auto_install_render": GsBoolConfig(
         "自动安装渲染依赖",
-        "启动时检测卡片所需的 playwright 与 Chromium 内核，缺失则自动下载安装"
+        "默认关闭。开启后启动时检测卡片所需的 playwright 与 Chromium 内核，缺失则自动下载安装"
         "（Chromium 约 150MB，视网络需数分钟，期间不影响其他指令）；"
-        "关闭后缺失依赖时只会回退纯文本，需自行执行 python -m playwright install chromium",
-        True,
+        "关闭时只提示手动安装，缺失也不影响点歌，长文本会自动回退纯文本。"
+        "主渲染路径是框架内置的 pytakumi，通常无需浏览器",
+        False,
     ),
     "send_voice": GsBoolConfig("语音发送", "以语音消息发送音频（歌曲较长时体验更好）", True),
     "send_file": GsBoolConfig("文件发送", "额外再发一份音频文件；语音能正常收听时无需开启", False),

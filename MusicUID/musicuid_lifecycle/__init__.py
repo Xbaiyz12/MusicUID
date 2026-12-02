@@ -140,13 +140,17 @@ async def prepare_render_env() -> None:
         register_bundled_fonts()
         return
     logger.info("[MusicUID] 未检测到 pytakumi，将尝试浏览器渲染回退")
-    if not music_config.get_config("auto_install_render").data:
-        logger.debug("[MusicUID] 自动安装渲染依赖已关闭，跳过检测")
-        return
     if await render_ready():
         logger.info("[MusicUID] 浏览器渲染可用，图片卡片就绪")
         return
-    logger.info("[MusicUID] 浏览器渲染也不可用，将在后台自动下载 Chromium")
+    if not music_config.get_config("auto_install_render").data:
+        logger.warning(
+            "[MusicUID] 浏览器渲染不可用，且自动安装已关闭；如需图片卡片请手动执行："
+            "python -m pip install playwright && python -m playwright install chromium。"
+            "未安装不影响点歌，长文本会回退纯文本"
+        )
+        return
+    logger.info("[MusicUID] 浏览器渲染不可用，将在后台自动下载 Chromium")
     task = asyncio.create_task(install_render_deps())
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)

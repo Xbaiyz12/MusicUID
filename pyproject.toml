@@ -14,6 +14,10 @@ dependencies = [
     "imageio-ffmpeg>=0.5.1",
 ]
 
+[project.optional-dependencies]
+# 浏览器渲染只是 pytakumi 不可用时的兜底，默认不装；需要时 pip install "MusicUID[render]"
+render = ["playwright>=1.40"]
+
 [build-system]
 requires = ["pdm-backend"]
 build-backend = "pdm.backend"
