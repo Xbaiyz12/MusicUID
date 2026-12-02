@@ -2306,6 +2306,77 @@ def test_play_song_reports_when_all_switches_are_off(monkeypatch: pytest.MonkeyP
     assert sent == ["语音、文件、卡片发送均已关闭，请在配置里至少开启一项才能收到歌曲"]
 
 
+def test_auto_install_render_defaults_to_off() -> None:
+    """对外发布默认不自动装依赖，避免启动时执行 pip install。"""
+    from MusicUID.MusicUID.musicuid_config import CONFIG_DEFAULT
+
+    assert CONFIG_DEFAULT["auto_install_render"].data is False
+
+
+def test_play_song_cancels_card_task_when_audio_delivery_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    """音频链路抛异常时卡片任务必须被取消，不能留成孤儿协程。"""
+    from MusicUID.MusicUID import musicuid_play
+    from MusicUID.MusicUID.musicuid_play import play_song
+
+    cancelled: list[bool] = []
+
+    async def slow_card(bot: object, song: SongInfo, audio_url: str) -> bool:
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+        return True
+
+    async def boom_deliver(bot: object, song: SongInfo, audio_url: str, **kwargs: object) -> str:
+        raise RuntimeError("音频链路异常")
+
+    class FakeProvider:
+        display_name = "QQ音乐"
+        supports_play = True
+
+        async def play_url(self, song: SongInfo) -> str:
+            return "https://example.com/audio"
+
+    class FakeBot:
+        bot_id = "onebot"
+
+        async def send(self, message: object) -> None:
+            return None
+
+    monkeypatch.setattr(musicuid_play, "_send_card_quietly", slow_card)
+    monkeypatch.setattr(musicuid_play, "deliver_audio", boom_deliver)
+    monkeypatch.setattr(musicuid_play, "get_provider", lambda platform: FakeProvider())
+    monkeypatch.setattr(
+        musicuid_play,
+        "music_config",
+        SimpleNamespace(
+            get_config=lambda name: SimpleNamespace(
+                data={
+                    "download_hint": False,
+                    "send_voice": True,
+                    "send_file": False,
+                    "send_music_card": True,
+                    "local_file_ref": False,
+                    "download_timeout": 5,
+                    "keep_temp_sec": 10,
+                    "voice_max_mb": 10,
+                    "voice_bitrate": 128,
+                    "write_meta": False,
+                }[name]
+            )
+        ),
+    )
+    song = SongInfo(platform="qq", song_id="MID", name="晴天", singers="周杰伦")
+
+    async def runner() -> None:
+        with pytest.raises(RuntimeError, match="音频链路异常"):
+            await play_song(FakeBot(), song)
+
+    asyncio.run(runner())
+    assert cancelled == [True]
+
+
 def test_netease_transport_error_is_not_account_failure(
     tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
