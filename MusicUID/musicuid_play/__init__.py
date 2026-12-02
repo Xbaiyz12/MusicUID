@@ -128,17 +128,22 @@ async def play_song(bot: Bot, song: SongInfo) -> None:
     if not provider.supports_play:
         await bot.send(f"{provider.display_name} 暂不支持音频下发，只提供搜索与信息展示")
         return
-    if not any(
-        (
-            music_config.get_config("send_voice").data,
-            music_config.get_config("send_file").data,
-            music_config.get_config("send_music_card").data,
-        )
-    ):
+    # 配置在本次发送内只读一次：既减少重复查找，也保证整首歌用同一套参数
+    send_voice = music_config.get_config("send_voice").data
+    send_file = music_config.get_config("send_file").data
+    send_card = music_config.get_config("send_music_card").data
+    if not any((send_voice, send_file, send_card)):
         await bot.send("语音、文件、卡片发送均已关闭，请在配置里至少开启一项才能收到歌曲")
         return
+    download_hint = music_config.get_config("download_hint").data
+    local_ref = music_config.get_config("local_file_ref").data
+    timeout = float(music_config.get_config("download_timeout").data)
+    keep_sec = music_config.get_config("keep_temp_sec").data
+    voice_max_mb = music_config.get_config("voice_max_mb").data
+    voice_bitrate = music_config.get_config("voice_bitrate").data
+    write_meta = music_config.get_config("write_meta").data
     # 取流加下载可能要十几秒，先回一句，免得用户以为命令没触发
-    if music_config.get_config("download_hint").data:
+    if download_hint:
         await bot.send(f"⏬ 正在准备《{song.name}》，稍等…")
     try:
         audio_url = await provider.play_url(song)
@@ -160,23 +165,30 @@ async def play_song(bot: Bot, song: SongInfo) -> None:
     if song.album:
         header += f"\n💽 {song.album}"
     card_task = asyncio.create_task(_send_card_quietly(bot, song, audio_url))
-    result, _ = await asyncio.gather(
-        deliver_audio(
-            bot,
-            song,
-            audio_url,
-            header=header,
-            send_voice=music_config.get_config("send_voice").data,
-            send_file=music_config.get_config("send_file").data,
-            local_ref=music_config.get_config("local_file_ref").data,
-            timeout=float(music_config.get_config("download_timeout").data),
-            keep_sec=music_config.get_config("keep_temp_sec").data,
-            voice_max_mb=music_config.get_config("voice_max_mb").data,
-            voice_bitrate=music_config.get_config("voice_bitrate").data,
-            write_meta=music_config.get_config("write_meta").data,
-        ),
-        card_task,
-    )
+    result = ""
+    try:
+        result, _ = await asyncio.gather(
+            deliver_audio(
+                bot,
+                song,
+                audio_url,
+                header=header,
+                send_voice=send_voice,
+                send_file=send_file,
+                local_ref=local_ref,
+                timeout=timeout,
+                keep_sec=keep_sec,
+                voice_max_mb=voice_max_mb,
+                voice_bitrate=voice_bitrate,
+                write_meta=write_meta,
+            ),
+            card_task,
+        )
+    finally:
+        # 主链路异常时卡片任务会失去引用继续跑，必须显式取消并回收
+        if not card_task.done():
+            card_task.cancel()
+            await asyncio.gather(card_task, return_exceptions=True)
     if result:
         await bot.send(result)
 
