@@ -61,27 +61,6 @@ def parse_platform(text: str, fallback: str) -> tuple[str, str]:
     return key, parts[1].strip() if len(parts) > 1 else ""
 
 
-def strip_words(raw: str, words: tuple[str, ...]) -> str:
-    """按关键字剥离命令词，保留其余部分的原始大小写。
-
-    Cookie 值（MUSIC_U / qm_keyst）与部分平台的用户 ID 都大小写敏感，
-    所以这里只能大小写不敏感地定位、按原样切除。
-
-    Args:
-        raw: 用户输入的原文。
-        words: 依次剥离的命令词。
-
-    Returns:
-        剥离后的参数文本。
-    """
-    result = raw
-    for word in words:
-        index = result.lower().find(word)
-        if index >= 0:
-            result = result[:index] + result[index + len(word) :]
-    return result.strip()
-
-
 async def search_songs(platform: str, keyword: str) -> list[SongInfo]:
     """Search a platform with the configured list size.
 
@@ -217,63 +196,12 @@ async def song_request(bot: Bot, ev: Event) -> None:
 
     clean_kw = keyword.strip().lower()
 
-    # 1. 帮助指令拦截路由
+    # 只保留帮助分流；登录、Cookie、白名单等管理命令由各自的 SV 命中，
+    # 不再从歌名里猜关键词，否则「点歌 状态」「点歌 登录」会被吞掉
     if clean_kw in ("帮助", "help", "菜单", "menu"):
         from ..musicuid_help import send_help
 
         await send_help(bot, ev)
-        return
-
-    # 2. 登录与凭据控制指令拦截路由（防止被误当作歌名搜索）
-    control_prefixes = (
-        "登录",
-        "login",
-        "状态",
-        "status",
-        "白名单",
-        "加白",
-        "删白",
-        "cookie",
-        "设置cookie",
-        "导入cookie",
-        "绑定",
-    )
-    if clean_kw.startswith(control_prefixes) or "登录" in clean_kw or "cookie" in clean_kw or "白名单" in clean_kw:
-        from ..musicuid_login import (
-            handle_login,
-            add_whitelist,
-            list_whitelist,
-            remove_whitelist,
-            handle_set_cookie,
-            check_login_status,
-        )
-
-        # 判断用 lower 副本，下发的参数必须是原文，否则凭据会被改写成小写
-        raw_kw = keyword.strip()
-        if clean_kw.startswith(("状态", "status")) or clean_kw == "登录状态":
-            await check_login_status(bot, ev)
-            return
-        if clean_kw in ("白名单", "白名单列表") or clean_kw.startswith("白名单"):
-            await list_whitelist(bot, ev)
-            return
-        if clean_kw.startswith(("加白", "添加白名单")):
-            ev.text = strip_words(raw_kw, ("添加白名单", "加白"))
-            await add_whitelist(bot, ev)
-            return
-        if clean_kw.startswith(("删白", "删除白名单")):
-            ev.text = strip_words(raw_kw, ("删除白名单", "删白"))
-            await remove_whitelist(bot, ev)
-            return
-        if "cookie" in clean_kw or clean_kw.startswith("绑定"):
-            ev.command = "设置cookie"
-            ev.text = strip_words(raw_kw, ("设置cookie", "导入cookie", "cookie", "绑定"))
-            await handle_set_cookie(bot, ev)
-            return
-
-        # 登录处理（如 网易云登录、酷狗登录、登录 网易云 等）
-        ev.command = "点歌登录"
-        ev.text = strip_words(raw_kw, ("登录", "login"))
-        await handle_login(bot, ev)
         return
 
     if platform:

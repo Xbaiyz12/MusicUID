@@ -1238,38 +1238,41 @@ def test_status_entries_and_card_fallback(monkeypatch: pytest.MonkeyPatch) -> No
     assert "image" in str(sent_messages[0])
 
 
-def test_command_conflict_interception(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_song_request_does_not_intercept_control_words(monkeypatch: pytest.MonkeyPatch) -> None:
+    """登录/状态/白名单等词现在按歌名搜索，不再被管理指令吞掉。"""
+    from MusicUID.MusicUID import musicuid_play
     from MusicUID.MusicUID.musicuid_play import song_request
     from MusicUID.MusicUID.musicuid_config import music_config
 
+    searched: list[str] = []
     sent_messages: list[object] = []
 
     class MockBot:
         async def send(self, msg: object) -> None:
             sent_messages.append(msg)
 
-    monkeypatch.setattr(music_config, "get_config", lambda name: SimpleNamespace(data=False))
+    async def fake_search(platform: str, keyword: str) -> musicuid_play.PlatformResult:
+        searched.append(keyword)
+        return musicuid_play.PlatformResult(platform=platform, songs=[])
 
-    # 1. 用户输入 "点歌 帮助" -> 路由到帮助，不搜歌
-    bot = MockBot()
+    monkeypatch.setattr(music_config, "get_config", lambda name: SimpleNamespace(data=False))
+    monkeypatch.setattr(musicuid_play, "search_platform", fake_search)
+
+    # 1. 这些词都应当作为关键词进入搜索，而不是被路由到登录/状态/白名单
+    for word in ("白名单", "状态", "登录"):
+        searched.clear()
+        sent_messages.clear()
+        ev = Event(user_id="10001", user_pm=1, text=word, command="点歌")
+        asyncio.run(song_request(MockBot(), ev))
+        assert searched == [word, word, word]
+        assert not any("MusicUID 登录白名单" in str(msg) or "凭据与音源状态" in str(msg) for msg in sent_messages)
+
+    # 2. 帮助仍走显式分流
+    sent_messages.clear()
     ev_help = Event(user_id="10001", user_pm=1, text="帮助", command="点歌")
-    asyncio.run(song_request(bot, ev_help))
+    asyncio.run(song_request(MockBot(), ev_help))
     assert len(sent_messages) >= 1
     assert "🎵 MusicUID · 多平台点歌" in str(sent_messages[0])
-
-    # 2. 用户输入 "点歌 白名单" -> 路由到白名单列表，不搜歌
-    sent_messages.clear()
-    ev_wl = Event(user_id="10001", user_pm=1, text="白名单", command="点歌")
-    asyncio.run(song_request(bot, ev_wl))
-    assert len(sent_messages) >= 1
-    assert "MusicUID 登录白名单" in str(sent_messages[0])
-
-    # 3. 用户输入 "点歌 状态" -> 路由到凭据状态查询
-    sent_messages.clear()
-    ev_status = Event(user_id="10001", user_pm=1, text="状态", command="点歌")
-    asyncio.run(song_request(bot, ev_status))
-    assert len(sent_messages) >= 1
-    assert "MusicUID 音乐平台凭据与音源状态" in str(sent_messages[0])
 
 
 def test_qq_cookie_direct_command(monkeypatch: pytest.MonkeyPatch) -> None:
