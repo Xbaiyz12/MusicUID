@@ -2760,7 +2760,7 @@ def test_music_search_tool_returns_list_without_audio(monkeypatch: pytest.Monkey
         )
 
     monkeypatch.setattr(musicuid_play, "search_platform", fake_search)
-    text = asyncio.run(musicuid_play.music_search_tool("晴天"))
+    text = asyncio.run(musicuid_play.music_search_tool(Event(user_id="1"), "晴天"))
 
     assert "未播放" in text
     assert "1. 晴天 - 周杰伦" in text

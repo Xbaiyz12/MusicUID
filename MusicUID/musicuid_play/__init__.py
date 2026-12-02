@@ -386,7 +386,7 @@ async def song_lyric(bot: Bot, ev: Event) -> None:
     aliases=["音乐·点歌", "音乐·搜歌", "音乐·找歌"],
     brief="按关键词搜索网易云/QQ音乐/酷狗歌曲并返回列表，不自动播放",
 )
-async def music_search_tool(keyword: str, platform: str = "") -> str:
+async def music_search_tool(ev: Event, keyword: str, platform: str = "") -> str:
     """搜索歌曲并返回结构化列表（不会自动发音频）。
 
     当用户想听歌、找歌、问某首歌在哪个平台、或要求推荐歌曲时调用。
@@ -396,6 +396,9 @@ async def music_search_tool(keyword: str, platform: str = "") -> str:
         keyword: 歌名或「歌手 歌名」，例如 "晴天"、"周杰伦 晴天"
         platform: 可选，netease / qq / kugou；留空则三平台都搜
     """
+    wait = cooldown_remaining(ev, "AI搜索", 12.0)
+    if wait > 0:
+        return f"搜索太频繁，请 {wait} 秒后再试"
     key = resolve_platform(platform) if platform else ""
     platforms = (key,) if key else SEARCH_ORDER
     results = [await search_platform(p, keyword) for p in platforms]
